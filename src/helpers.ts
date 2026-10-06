@@ -109,7 +109,13 @@ export const WINDOW_TOOL = hasTool("kdotool") ? "kdotool" : hasTool("xdotool") ?
 // instead of spawning two subprocesses per handled event.
 const focusCache: { value: boolean; at: number } = { value: false, at: 0 }
 
-function computeFocus(): boolean {
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {}
+}
+
+function checkActiveWindow(): boolean {
   try {
     if (!WINDOW_TOOL) return false
     const activeId = execFileSync(WINDOW_TOOL, ["getactivewindow"], {
@@ -143,6 +149,15 @@ function computeFocus(): boolean {
   } catch {
     return false
   }
+}
+
+function computeFocus(): boolean {
+  if (checkActiveWindow()) return true
+  // KDE Wayland (kdotool) can briefly report the compositor surface
+  // (kwin_wayland) as the active window while a terminal still has focus; a
+  // false "unfocused" fires banners at focus. Settle briefly and confirm once.
+  sleepSync(120)
+  return checkActiveWindow()
 }
 
 export function activeWindowIsThisSession(ttlMs = 300): boolean {

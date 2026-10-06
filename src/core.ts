@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { join, basename } from "node:path"
 import { homedir } from "node:os"
 
@@ -219,9 +219,12 @@ export type EventKind = "permission" | "permission.kill" | "question" | "form.se
 
 /**
  * Maps an OpenCode event type to the notifier behavior it triggers.
- * v2.0.16 emits `session.execution.succeeded/failed`; `session.idle`,
- * `session.status` and `session.error` are legacy types with no v2.0.16
- * producer, kept for forward compatibility.
+ *
+ * Only a genuine completion maps to "completed": `session.execution.succeeded`.
+ * `session.execution.failed` maps to "error". `session.idle` and
+ * `session.status` deliberately map to "none" — a session becomes idle waiting
+ * for the next prompt after *every* answer, so treating idle as completion
+ * would fire a "Completed" banner for nothing.
  */
 export function classifyEvent(type: string): EventKind {
   switch (type) {
@@ -237,13 +240,87 @@ export function classifyEvent(type: string): EventKind {
     case "session.created":
       return "started"
     case "session.execution.succeeded":
-    case "session.idle":
-    case "session.status":
       return "completed"
     case "session.execution.failed":
     case "session.error":
       return "error"
+    case "session.execution.interrupted":
+    case "session.execution.started":
+    case "session.idle":
+    case "session.status":
+      return "none"
     default:
       return "none"
   }
+}
+
+// ------------------------------------------------------------------ scoping
+//
+// The shared background service streams every session's events to every
+// connected TUI over the same /api/event channel. Events therefore carry
+// (or can be resolved to) a session that belongs to another project. Without a
+// per-instance scope check, a TUI would show — and mislabel — every other
+// project's progress. The helpers below implement that check.
+
+/** Strips trailing slashes so `/a/b/` and `/a/b` compare equal. Root stays `/`. */
+export function normalizeDirectory(dir: string | undefined): string | undefined {
+  if (!dir) return undefined
+  const trimmed = dir.replace(/\/+$/, "")
+  return trimmed === "" ? "/" : trimmed
+}
+
+/**
+ * Canonical directory for scope comparisons: resolves symlinks when the path
+ * exists, then normalizes trailing slashes. Falls back to the normalized
+ * input when the path does not exist (realpath throws).
+ */
+export function canonicalDirectory(dir: string | undefined): string | undefined {
+  const normalized = normalizeDirectory(dir)
+  if (!normalized) return undefined
+  try {
+    return normalizeDirectory(realpathSync(normalized))
+  } catch {
+    return normalized
+  }
+}
+
+/** True when both arguments point at the same directory. */
+export function sameDirectory(a: string | undefined, b: string | undefined): boolean {
+  const ca = canonicalDirectory(a)
+  const cb = canonicalDirectory(b)
+  if (!ca || !cb) return false
+  return ca === cb
+}
+
+export type EventScopeInput = {
+  /** Directory carried on the event, when present. */
+  eventDirectory: string | undefined
+  /** Canonical directory this TUI runs in (the owning project). */
+  ownDirectory: string | undefined
+  /** Resolves a session id to its directory, when the session API provides it. */
+  sessionDirectory: (sessionID: string) => string | undefined
+  /** Root session owning the event; scope is decided at root granularity. */
+  rootSessionID: string
+  /** Sessions this TUI can see, used when neither the event nor the session APIs expose a directory. */
+  knownSessionIDs?: ReadonlySet<string>
+}
+
+/**
+ * True when the event belongs to a different project than the TUI this plugin
+ * runs in. Resolution order:
+ *   1. the event's own directory, when present,
+ *   2. the root session's directory from the session API,
+ *   3. membership in `knownSessionIDs` (a set of this TUI's own sessions).
+ * When nothing at all is known the event is kept (permissive), so a session
+ * API that lacks directory info cannot silently silence real notifications.
+ */
+export function isForeignEvent(input: EventScopeInput): boolean {
+  const { eventDirectory, ownDirectory, sessionDirectory, rootSessionID, knownSessionIDs } = input
+  if (ownDirectory) {
+    if (eventDirectory) return !sameDirectory(eventDirectory, ownDirectory)
+    const rootDir = sessionDirectory(rootSessionID)
+    if (rootDir) return !sameDirectory(rootDir, ownDirectory)
+  }
+  if (knownSessionIDs !== undefined) return !knownSessionIDs.has(rootSessionID)
+  return false
 }

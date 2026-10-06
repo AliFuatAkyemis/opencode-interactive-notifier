@@ -1,4 +1,7 @@
 import { type ChildProcess } from "node:child_process"
+import { appendFileSync } from "node:fs"
+import { join } from "node:path"
+import { homedir } from "node:os"
 import {
   loadConfig,
   permissionSummary,
@@ -13,6 +16,8 @@ import {
   classifyEvent,
   projectName,
   parseBannerOut,
+  canonicalDirectory,
+  isForeignEvent,
   type Config,
   type FormInfo,
   type FormPrompt,
@@ -25,6 +30,13 @@ import { runBanner, runKdialog, closeBanner, activeWindowIsThisSession, focusTer
 // in-repo on purpose: matches the rest of the package, which also avoids the
 // heavy @opencode/plugin peer tree for its server entrypoint.
 // ---------------------------------------------------------------------------
+
+type TuiSession = {
+  sessionID: string
+  title?: string
+  parentID?: string
+  location?: { directory?: string }
+}
 
 type TuiTab = {
   sessionID: string
@@ -51,8 +63,8 @@ type TuiContext = {
     on: (type: string, handler: (event: any) => void) => () => void
     listen: (handler: (event: { details: TuiEvent }) => void) => () => void
     session: {
-      list(): Array<{ sessionID: string; title?: string; parentID?: string }>
-      get(sessionID: string): { sessionID: string; title?: string; parentID?: string } | undefined
+      list(): Array<TuiSession>
+      get(sessionID: string): TuiSession | undefined
       root(sessionID: string): string
       form: {
         reply(input: { sessionID: string; formID: string; answer: Record<string, unknown> }, location?: unknown): Promise<void>
@@ -88,7 +100,46 @@ export function createNotifier(ctx: TuiContext): () => void {
 
   const directory = ctx.location?.directory ?? process.cwd()
   const project = projectName(directory)
+  const ownDirectory = canonicalDirectory(directory)
   const timeout = (config.timeout ?? 30) * 1000
+
+  // -- debug ----------------------------------------------------------------
+  // OC_NOTIFIER_DEBUG=1 appends one JSON line per handled event and per
+  // notify/suppress decision. Useful to see exactly which events a TUI
+  // receives (the shared service streams every project's sessions) and why a
+  // banner did or did not fire.
+  const debug = process.env.OC_NOTIFIER_DEBUG === "1" || process.env.OC_NOTIFIER_DEBUG?.toLowerCase() === "true"
+  const debugPath = join(homedir(), ".local", "share", "opencode", "opencode-interactive-notifier-debug.log")
+  function debugLog(event: string, fields: Record<string, unknown>): void {
+    if (!debug) return
+    try {
+      appendFileSync(debugPath, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...fields }) + "\n")
+    } catch {}
+  }
+
+  // -- scope ---------------------------------------------------------------
+  // The background service streams every session's events to every connected
+  // TUI. Only sessions that live in THIS TUI's project may notify; everything
+  // else belongs to another TUI's plugin instance (which notifies for it with
+  // the correct label and focus semantics).
+  const sessionDirectoryOf = (sessionID: string): string | undefined => {
+    try {
+      return ctx.data.session.get(sessionID)?.location?.directory
+    } catch {
+      return undefined
+    }
+  }
+  const ownSessionIDs = (): ReadonlySet<string> => {
+    const ids = new Set<string>()
+    try {
+      if (ctx.ui.tabs.enabled()) {
+        for (const tab of ctx.ui.tabs.list()) ids.add(tab.sessionID)
+      } else {
+        for (const s of ctx.data.session.list()) ids.add(s.sessionID)
+      }
+    } catch {}
+    return ids
+  }
 
   // Live processes we may need to end while an event is in flight.
   // - kind "banner": notify-send behind a notification; id = daemon id (-p),
@@ -178,11 +229,14 @@ export function createNotifier(ctx: TuiContext): () => void {
    * the "other tab" exception compares tabs the user actually sees.
    */
   const isSuppressed = (root: string | undefined, applyTabException = true): boolean => {
-    if (config.suppressWhenFocused === false) return false
-    const focused = activeWindowIsThisSession()
-    if (!focused) return false
+    const suppressEnabled = config.suppressWhenFocused !== false
+    const focused = suppressEnabled ? activeWindowIsThisSession() : false
     const activeTab = ctx.ui.tabs.enabled() ? ctx.ui.tabs.list().find((tab) => tab.active)?.sessionID : undefined
-    return shouldSuppressEvent({ focused, activeTab, root, suppressWhenFocused: true, applyTabException })
+    const suppressed = suppressEnabled
+      ? shouldSuppressEvent({ focused, activeTab, root, suppressWhenFocused: true, applyTabException })
+      : false
+    debugLog("suppress-decision", { root, applyTabException, suppressEnabled, focused, activeTab, suppressed })
+    return suppressed
   }
 
   // -- permission -----------------------------------------------------------
@@ -191,6 +245,7 @@ export function createNotifier(ctx: TuiContext): () => void {
     if (isSuppressed(rootOf(p.sessionID))) return
     const root = rootOf(p.sessionID)
     const { title, text } = permissionSummary(p)
+    debugLog("notify", { kind: "permission", root, title })
     try {
       const res = await runBanner(title, text, bannerActions(config, "permission"), {
         timeoutMs: timeout,
@@ -240,6 +295,7 @@ export function createNotifier(ctx: TuiContext): () => void {
     if (settled.has(form.id)) return
     if (isSuppressed(rootOf(form.sessionID))) return
     const root = rootOf(form.sessionID)
+    debugLog("notify", { kind: "question", root })
     try {
       const res = await runBanner("Question", questionBody(form), bannerActions(config, "answer"), {
         timeoutMs: timeout,
@@ -281,6 +337,7 @@ export function createNotifier(ctx: TuiContext): () => void {
     // Startup notifications never fire while focused, not even from another tab.
     if (isSuppressed(sessionID, false)) return
     const key = `started-${sessionID}`
+    debugLog("notify", { kind: "started", root: sessionID })
     try {
       await runBanner("Started", withProject(""), [], { timeoutMs: timeout, onSpawn: watchBanner(key, sessionID), onId: watchId(key) })
     } catch {}
@@ -303,6 +360,7 @@ export function createNotifier(ctx: TuiContext): () => void {
     if (root !== sessionID) return // only root sessions notify
     if (isSuppressed(root)) return
     const key = `completed-${root}`
+    debugLog("notify", { kind: "completed", root })
     try {
       const res = await runBanner("Completed", withProject(""), bannerActions(config, "jump"), {
         timeoutMs: timeout,
@@ -321,6 +379,7 @@ export function createNotifier(ctx: TuiContext): () => void {
     if (root !== sessionID) return
     if (isSuppressed(root)) return
     const key = `error-${root}`
+    debugLog("notify", { kind: "error", root })
     const lines: string[] = []
     if (error?.type) lines.push(`Error: ${error.type}`)
     if (error?.message) lines.push(error.message)
@@ -338,10 +397,26 @@ export function createNotifier(ctx: TuiContext): () => void {
 
   const off = ctx.data.listen(({ details }) => {
     const data = details?.data ?? {}
-    // Ignore events from other workspaces/projects on a shared server so
-    // notifications and jumps stay scoped to the location this TUI runs in.
+    const sessionID = (data.sessionID ?? data.form?.sessionID) as string | undefined
     const eventLocation = details?.location?.directory
-    if (details?.type && ctx.location?.directory && eventLocation && eventLocation !== ctx.location.directory) return
+    debugLog("event", { type: details?.type, sessionID, eventLocation, ownDirectory })
+    // Events from other workspaces/projects on a shared server belong to
+    // another TUI's plugin instance: skip them so notifications and jumps stay
+    // scoped to the location this TUI runs in, with the correct project label.
+    if (sessionID) {
+      const root = rootOf(sessionID)
+      const foreign = isForeignEvent({
+        eventDirectory: eventLocation,
+        ownDirectory,
+        sessionDirectory: sessionDirectoryOf,
+        rootSessionID: root,
+        knownSessionIDs: ownSessionIDs(),
+      })
+      if (foreign) {
+        debugLog("skip-foreign", { type: details?.type, sessionID, root })
+        return
+      }
+    }
     // Leaving the TUI for a moment and coming back while a banner is pending
     // should clear it right away ("start a new task" fires events fast).
     dismissIfFocused()
@@ -367,7 +442,7 @@ export function createNotifier(ctx: TuiContext): () => void {
           void handleCreated(data.sessionID, data.parentID)
           break
         case "completed":
-          if (!data.status || data.status.type === "idle") void handleCompletion(data.sessionID)
+          void handleCompletion(data.sessionID)
           break
         case "error":
           void handleError(data.sessionID, data.error)

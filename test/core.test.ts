@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
@@ -14,6 +14,9 @@ import {
   answersToFormReply,
   parseKdialogChecklist,
   classifyEvent,
+  normalizeDirectory,
+  sameDirectory,
+  isForeignEvent,
   bannerActions,
   buildBannerArgs,
   projectName,
@@ -204,9 +207,11 @@ test("classifyEvent maps the v2.0.16 lifecycle events", () => {
   assert.equal(classifyEvent("session.execution.failed"), "error")
   assert.equal(classifyEvent("session.execution.interrupted"), "none")
   assert.equal(classifyEvent("session.execution.started"), "none")
-  // legacy/belt-and-braces types still recognized
-  assert.equal(classifyEvent("session.idle"), "completed")
-  assert.equal(classifyEvent("session.status"), "completed")
+  // "idle" is a pause, not a completion: a session becomes idle waiting for
+  // the next prompt after every answer, so it must never fire "Completed".
+  assert.equal(classifyEvent("session.idle"), "none")
+  assert.equal(classifyEvent("session.status"), "none")
+  // legacy error type still recognized
   assert.equal(classifyEvent("session.error"), "error")
   assert.equal(classifyEvent("session.created"), "started")
   assert.equal(classifyEvent("permission.asked"), "permission")
@@ -215,6 +220,124 @@ test("classifyEvent maps the v2.0.16 lifecycle events", () => {
   assert.equal(classifyEvent("form.replied"), "form.settled")
   assert.equal(classifyEvent("form.cancelled"), "form.settled")
   assert.equal(classifyEvent("message.updated"), "none")
+})
+
+// -------------------------------------------------- event scope / directory
+
+test("normalizeDirectory strips trailing slashes but keeps root", () => {
+  assert.equal(normalizeDirectory("/home/user/project"), "/home/user/project")
+  assert.equal(normalizeDirectory("/home/user/project/"), "/home/user/project")
+  assert.equal(normalizeDirectory("/home/user/project///"), "/home/user/project")
+  assert.equal(normalizeDirectory("/"), "/")
+  assert.equal(normalizeDirectory(undefined), undefined)
+})
+
+test("sameDirectory treats equal paths and trailing-slash variants as equal", () => {
+  assert.equal(sameDirectory("/home/user/project", "/home/user/project"), true)
+  assert.equal(sameDirectory("/home/user/project/", "/home/user/project"), true)
+  assert.equal(sameDirectory("/home/user/project", "/home/user/other"), false)
+  assert.equal(sameDirectory("/home/user/project", undefined), false)
+  assert.equal(sameDirectory(undefined, "/home/user/project"), false)
+})
+
+test("sameDirectory resolves symlinks before comparing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-notifier-"))
+  try {
+    const real = join(dir, "real")
+    const link = join(dir, "link")
+    mkdirSync(real, { recursive: true })
+    symlinkSync(real, link, "dir")
+    assert.equal(sameDirectory(link, real), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("isForeignEvent drops events from a different project", () => {
+  const lookup = () => undefined
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: "/home/user/other",
+      ownDirectory: "/home/user/project",
+      sessionDirectory: lookup,
+      rootSessionID: "ses_root",
+    }),
+    true,
+  )
+})
+
+test("isForeignEvent keeps events from the owning project", () => {
+  const lookup = () => undefined
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: "/home/user/project/",
+      ownDirectory: "/home/user/project",
+      sessionDirectory: lookup,
+      rootSessionID: "ses_root",
+    }),
+    false,
+  )
+})
+
+test("isForeignEvent resolves the session directory when the event lacks one", () => {
+  const sessionDirectory = (id: string) => (id === "ses_root" ? "/home/user/other" : undefined)
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: undefined,
+      ownDirectory: "/home/user/project",
+      sessionDirectory,
+      rootSessionID: "ses_root",
+    }),
+    true,
+  )
+  const sessionDirectoryOwn = (id: string) => (id === "ses_root" ? "/home/user/project" : undefined)
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: undefined,
+      ownDirectory: "/home/user/project",
+      sessionDirectory: sessionDirectoryOwn,
+      rootSessionID: "ses_root",
+    }),
+    false,
+  )
+})
+
+test("isForeignEvent falls back to known sessions when no directory is available", () => {
+  const lookup = () => undefined
+  // unknown session → foreign
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: undefined,
+      ownDirectory: undefined,
+      sessionDirectory: lookup,
+      rootSessionID: "ses_foreign",
+      knownSessionIDs: new Set(["ses_own"]),
+    }),
+    true,
+  )
+  // known session → local
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: undefined,
+      ownDirectory: undefined,
+      sessionDirectory: lookup,
+      rootSessionID: "ses_own",
+      knownSessionIDs: new Set(["ses_own"]),
+    }),
+    false,
+  )
+})
+
+test("isForeignEvent is permissive when nothing is known", () => {
+  assert.equal(
+    isForeignEvent({
+      eventDirectory: undefined,
+      ownDirectory: undefined,
+      sessionDirectory: () => undefined,
+      rootSessionID: "ses_any",
+    }),
+    false,
+  )
 })
 
 // ----------------------------------------------------------- banner actions

@@ -10,7 +10,7 @@ OpenCode V2 separates the terminal UI (TUI/client) from the background service. 
 
 - **Permissions**: banner with `Allow once` / `Always allow` / `Reject` buttons → direct reply
 - **Questions**: notification; clicking the notification **body** opens a kdialog dialog (menu / checklist / inputbox with custom answer) → form reply
-- **Session events**: `Started · <project>` / `Completed · <project>` / `Error · <project>` banners
+- **Session events**: `Started · <project>` / `Completed · <project>` / `Error · <project>` banners. "Completed" only fires on a **genuine completion** (`session.execution.succeeded`); idle pauses (waiting for your next prompt) do not count as completion. Each TUI instance only notifies for sessions that live in **its own project** — the shared service streams every project's events to every TUI, so other projects' events are skipped here and their owning TUI shows them with the correct label. Background work in *other* opencode windows therefore still notifies when it really finishes.
 - **Jump to result**: clicking the `Completed` notification **body** switches the TUI to the tab whose task finished and raises the terminal window
 - **Focus-aware**: notifications are suppressed while the TUI's terminal window is focused — unless the event comes from a *different tab* (background work still notifies). The same rule **dismisses** a pending banner the moment you return focus to the tab it belongs to: no click, no timeout wait — it is gone the moment you are looking at the result. Focusing a *different* tab keeps the banner clickable.
 - **Timeout**: banners expire automatically, no answer/jump performed
@@ -73,6 +73,14 @@ The plugin works with sensible defaults out of the box. To customize, create `~/
 | `suppressWhenFocused` | `true` | Suppress notifications while the TUI terminal is focused (except other-tab events; set `false` to always notify) |
 | `timeout` | `30` | Banner lifetime in seconds; no answer/jump after it expires |
 | `notificationInteraction` | `"body"` | `"body"` = notification body click activates the action; `"buttons"` = visible action buttons |
+
+## Debugging
+
+Set `OC_NOTIFIER_DEBUG=1` and one JSON line per handled event (and per notify /
+suppress / skip decision) is appended to
+`~/.local/share/opencode/opencode-interactive-notifier-debug.log`. Useful to
+see exactly which events a TUI receives — the shared service streams every
+project's sessions — and why a banner did or did not fire.
 
 ## Suppression rule
 
