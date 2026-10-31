@@ -18,6 +18,7 @@ import {
   parseBannerOut,
   canonicalDirectory,
   isForeignEvent,
+  wrapBtwGenerate,
   type Config,
   type FormInfo,
   type FormPrompt,
@@ -86,6 +87,9 @@ type TuiContext = {
   client: {
     permission: {
       reply(input: { sessionID: string; requestID: string; decision: "once" | "always" | "reject"; message?: string }): Promise<unknown>
+    }
+    session: {
+      generate(input: { sessionID: string; prompt: string }, ...rest: unknown[]): Promise<{ text?: string }>
     }
   }
 }
@@ -374,6 +378,28 @@ export function createNotifier(ctx: TuiContext): () => void {
     release(key)
   }
 
+  // Built-in `/btw` side questions are transient: the answer arrives through
+  // `client.session.generate` and emits no server event. The shared client is
+  // wrapped below so a resolved `/btw` call notifies exactly like a completed
+  // turn, including focus-aware suppression, tab jump and pending-dismissal.
+  const handleBtw = async (sessionID: string, seq: number) => {
+    const root = rootOf(sessionID)
+    if (isSuppressed(root)) return
+    const key = `btw-${root}-${seq}`
+    debugLog("notify", { kind: "btw", root })
+    try {
+      const res = await runBanner("Answered", withProject(""), bannerActions(config, "jump"), {
+        timeoutMs: timeout,
+        onSpawn: watchBanner(key, root),
+        onId: watchId(key),
+      })
+      const action = parseBannerOut(res.out).action
+      const jumpAction = config.notificationInteraction === "buttons" ? "jump" : "default"
+      if (res.code === 0 && action === jumpAction) jumpTo(root)
+    } catch {}
+    release(key)
+  }
+
   const handleError = async (sessionID: string, error: { type?: string; message?: string } | undefined) => {
     const root = rootOf(sessionID)
     if (root !== sessionID) return
@@ -391,6 +417,29 @@ export function createNotifier(ctx: TuiContext): () => void {
       })
     } catch {}
     release(key)
+  }
+
+  // -- btw side questions ---------------------------------------------------
+  //
+  // `client` is shared by every TUI plugin (`r.client.api`), so wrapping the
+  // method catches the built-in `opencode.btw` command's transient generate
+  // call. Calls without the `/btw` preamble pass through untouched.
+  let btwSeq = 0
+  let restoreGenerate: (() => void) | undefined
+  const generate = ctx.client.session.generate
+  if (typeof generate === "function") {
+    const wrapped = wrapBtwGenerate(generate.bind(ctx.client.session), (sessionID) => {
+      btwSeq += 1
+      void handleBtw(sessionID, btwSeq)
+    })
+    try {
+      ctx.client.session.generate = wrapped
+      restoreGenerate = () => {
+        if (ctx.client.session.generate === wrapped) ctx.client.session.generate = generate
+      }
+    } catch (error) {
+      debugLog("btw-patch-failed", { error: String(error) })
+    }
   }
 
   // -- event subscription ---------------------------------------------------
@@ -460,6 +509,7 @@ export function createNotifier(ctx: TuiContext): () => void {
       clearInterval(focusTimer)
       focusTimer = undefined
     }
+    restoreGenerate?.()
     off()
   }
 }

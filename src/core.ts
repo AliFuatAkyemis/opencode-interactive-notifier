@@ -215,6 +215,32 @@ export function projectName(directory: string | undefined): string {
   return basename(directory ?? "")
 }
 
+// Built-in `/btw` (opencode.btw) calls `client.session.generate` with this
+// preamble. The side-question answer is transient, so no server event fires;
+// the TUI plugin detects the call and notifies when its promise resolves.
+export const BTW_PROMPT_MARKER = "The user is asking a quick side question about the conversation so far."
+
+export function isBtwPrompt(prompt: unknown): boolean {
+  return typeof prompt === "string" && prompt.includes(BTW_PROMPT_MARKER)
+}
+
+export type GenerateInput = { sessionID: string; prompt: string }
+export type GenerateFn = (input: GenerateInput, ...rest: unknown[]) => Promise<{ text?: string }>
+
+/**
+ * Wraps a shared `session.generate` client call so a resolved `/btw` side
+ * question can notify. Ordinary generate calls pass through unchanged, and a
+ * rejected generate never notifies because no answer was produced.
+ */
+export function wrapBtwGenerate<T extends GenerateFn>(generate: T, onBtw: (sessionID: string) => void): T {
+  const wrapped = async (input: GenerateInput, ...rest: unknown[]) => {
+    const result = await generate(input, ...rest)
+    if (isBtwPrompt(input?.prompt)) onBtw(input.sessionID)
+    return result
+  }
+  return wrapped as T
+}
+
 export type EventKind = "permission" | "permission.kill" | "question" | "form.settled" | "started" | "completed" | "error" | "none"
 
 /**

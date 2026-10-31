@@ -22,6 +22,9 @@ import {
   projectName,
   parseBannerOut,
   BANNER_ACTIONS,
+  isBtwPrompt,
+  wrapBtwGenerate,
+  BTW_PROMPT_MARKER,
 } from "../src/core.ts"
 
 // ---------------------------------------------------------------- loadConfig
@@ -422,6 +425,51 @@ test("BANNER_ACTIONS covers every banner key the plugin reacts to", () => {
   for (const key of ["default", "jump", "answer", "once", "always", "reject"]) {
     assert.ok(BANNER_ACTIONS.has(key), `missing ${key}`)
   }
+})
+
+// -------------------------------------------------------------------- btw
+
+test("isBtwPrompt detects the built-in /btw generate prompt", () => {
+  const prompt =
+    "The user is asking a quick side question about the conversation so far.\nAnswer directly and concisely in markdown from what you already know.\nDo not call any tools and do not take any actions.\n\nWhy did step 2 fail?"
+  assert.equal(isBtwPrompt(prompt), true)
+})
+
+test("isBtwPrompt ignores ordinary generate prompts and non-strings", () => {
+  assert.equal(isBtwPrompt("Summarize the session"), false)
+  assert.equal(isBtwPrompt(undefined), false)
+  assert.equal(isBtwPrompt(null), false)
+  assert.equal(isBtwPrompt(42), false)
+})
+
+test("wrapBtwGenerate calls the btw callback once and passes the result through", async () => {
+  const calls: string[] = []
+  const generate = async (input: { sessionID: string; prompt: string }) => {
+    calls.push(`${input.sessionID}:${input.prompt}`)
+    return { text: "answer" }
+  }
+  const wrapped = wrapBtwGenerate(generate, (sessionID) => calls.push(`btw:${sessionID}`))
+  const prompt = `${BTW_PROMPT_MARKER}\n\nWhy?`
+  const result = await wrapped({ sessionID: "ses_1", prompt })
+  assert.deepEqual(result, { text: "answer" })
+  assert.deepEqual(calls, [`ses_1:${prompt}`, "btw:ses_1"])
+})
+
+test("wrapBtwGenerate leaves ordinary generate calls unnotified", async () => {
+  let notified = 0
+  const wrapped = wrapBtwGenerate(async () => ({ text: "ok" }), () => notified++)
+  const result = await wrapped({ sessionID: "ses_1", prompt: "Summarize" })
+  assert.deepEqual(result, { text: "ok" })
+  assert.equal(notified, 0)
+})
+
+test("wrapBtwGenerate propagates failures without notifying", async () => {
+  let notified = 0
+  const wrapped = wrapBtwGenerate(async () => {
+    throw new Error("generate failed")
+  }, () => notified++)
+  await assert.rejects(() => wrapped({ sessionID: "ses_1", prompt: BTW_PROMPT_MARKER }), /generate failed/)
+  assert.equal(notified, 0)
 })
 
 // ------------------------------------------------------------------ misc
